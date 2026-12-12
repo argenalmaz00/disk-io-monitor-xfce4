@@ -8,13 +8,32 @@ Disk I/O Monitor — xfce4-genmon-plugin
 Формат: sda || sdb || sdc ||
 (имя диска, затем два вертикальных бара)
 
-Диски ищем через /dev/disk/by-id/ → symlink → /dev/sda
+Tooltip (наведение курсора) содержит полное имя диска и цветные текстовые
+прогресс-бары Read / Write / Total. genmon отдаёт <tool> в
+gtk_widget_set_tooltip_markup, поэтому используется Pango-разметка
+(<b>, <span foreground=...>) — теги и цвета отображаются, а не печатаются.
+
+Что показывать, задаётся настройкой disk_mode:
+  partitions (по умолчанию) — партиции: sda1, sda2, nvme0n1p1
+  disks                     — физические диски: sda, nvme0n1
+  all                       — и диски, и партиции
+Источник — /sys/class/block/ (там у каждой партиции есть файл «partition»),
+запасной путь — /proc/diskstats.
+
+`disk-io-monitor --setup-panel` сам добавляет (или чинит) элемент
+Generic Monitor в панели XFCE: пропишет команду, период 1 с, снимет
+метку и перезапустит панель, чтобы изменения применились.
+
 Процент нагрузки = из /proc/diskstats (read_ms / write_ms)
 
 Клик по ⚙ → открывает окно настроек.
 """
 
 import json
+import math
+import os
+import shutil
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -41,7 +60,21 @@ DEFAULT_CONFIG = {
     "bg_opacity":       85,          # прозрачность фона (0-100%)
     "show_read_pct":    True,        # показывать % чтения
     "show_write_pct":   True,        # показывать % записи
+    "busy_color":       "#4aa3ff",   # цвет бара Total (busy time) в tooltip
+    "bar_radius":       3,           # скругление контейнера бара (px, 0-8)
+    "border_color":     "#9e9ea8",   # цвет рамки контейнера = максимум (100%)
+    "disk_mode":        "partitions",# partitions | disks | all
 }
+
+# ── Панель XFCE (disk-io-monitor --setup-panel) ──
+PANEL_CHANNEL  = "xfce4-panel"
+PANEL_PLUGIN   = "genmon"          # имя плагина в конфиге панели
+PANEL_PERIOD   = 1000              # период обновления, мс (1 секунда)
+PANEL_LABEL    = "Disk I/O Monitor"
+
+# ── Tooltip ──────────────────────────────────────
+TOOLTIP_BAR_W     = 12   # длина текстового бара в символах
+TOOLTIP_EMPTY_CLR = "#6b6b78"  # «пустая» часть бара (видна и на светлом фоне)
 
 
 # ──────────────────────────────────────────────────
@@ -126,6 +159,106 @@ def _disks_from_procfs() -> dict:
 
 
 # ──────────────────────────────────────────────────
+#  Диски и партиции (/sys/class/block)
+# ──────────────────────────────────────────────────
+def _ignored(name: str) -> bool:
+    """loop/zram/md/ram/dm/sr/nbd — не диски пользователя."""
+    return name.startswith(("loop", "zram", "dm-", "md", "ram", "sr", "nbd"))
+
+
+def _is_partition(name: str) -> bool:
+    """Настоящий признак партиции: в /sys лежит файл 'partition'."""
+    try:
+        return (Path("/sys/class/block") / name / "partition").exists()
+    except Exception:
+        return False
+
+
+def _partition_parent(name: str) -> str:
+    """Диск-владелец партиции: sda1 → sda, nvme0n1p1 → nvme0n1."""
+    try:
+        return (Path("/sys/class/block") / name).resolve().parent.name
+    except Exception:
+        return ""
+
+
+def _block_names() -> list:
+    """Все устройства из /sys/class/block (пусто, если /sys не смонтирован)."""
+    try:
+        return sorted(p.name for p in Path("/sys/class/block").iterdir())
+    except Exception:
+        return []
+
+
+def _looks_like_partition(name: str) -> bool:
+    """Грубая эвристика для /proc/diskstats, когда /sys недоступен."""
+    if not name or not name[-1].isdigit():
+        return False
+    base = name.rstrip("0123456789")
+    if not base:
+        return False
+    # sda1, vda2, xvda3 — просто номер на конце;
+    # nvme0n1p1, mmcblk0p1 — база кончается на 'p'
+    return base.endswith("p") or name.startswith(("sd", "hd", "vd", "xvd"))
+
+
+def _partitions_from_procfs(disks: dict) -> dict:
+    """Запасной перечень партиций, если /sys недоступен."""
+    result = {}
+    try:
+        with open("/proc/diskstats") as f:
+            for line in f:
+                p = line.split()
+                if len(p) < 14:
+                    continue
+                name = p[2]
+                if _ignored(name) or not _looks_like_partition(name):
+                    continue
+                result[name] = f"/dev/{name}"
+    except Exception:
+        pass
+    return result
+
+
+def get_targets(mode: str = "partitions") -> dict:
+    """
+    Что показывать на панели.
+      mode = 'partitions' — только партиции (sda1, nvme0n1p1) — по умолчанию
+      mode = 'disks'      — только физические диски (sda, nvme0n1)
+      mode = 'all'        — и диски, и партиции
+    Возвращает {dev_name: dev_path}, напр. {'sda1': '/dev/sda1'}
+    """
+    disks = get_physical_disks()
+
+    parts = {}
+    names = _block_names()
+    if names:
+        for n in names:
+            if not _is_partition(n) or _ignored(n):
+                continue
+            parent = _partition_parent(n)
+            if parent and _ignored(parent):
+                continue
+            parts[n] = f"/dev/{n}"
+    if not parts:
+        parts = _partitions_from_procfs(disks)
+
+    mode = str(mode or "partitions").strip().lower()
+    if mode in ("disks", "disk", "hd"):
+        chosen = disks
+    elif mode in ("all", "both", "disks+partitions"):
+        chosen = dict(disks)
+        chosen.update(parts)
+    else:
+        chosen = parts
+
+    # пусто бывать не должно: лучше целые диски, чем пустой виджет
+    if not chosen:
+        chosen = disks or parts
+    return dict(sorted(chosen.items()))
+
+
+# ──────────────────────────────────────────────────
 #  Чтение /proc/diskstats
 # ──────────────────────────────────────────────────
 def read_diskstats() -> dict:
@@ -181,27 +314,93 @@ def hex_to_rgb(h: str) -> tuple:
     return tuple(int(h[i: i + 2], 16) / 255.0 for i in (0, 2, 4))
 
 
+def _rounded_rect(cr, x, y, w, h, r):
+    """Скруглённый прямоугольник — контейнер бара."""
+    r = max(0.0, min(float(r), w / 2.0, h / 2.0))
+    if r <= 0:
+        cr.rectangle(x, y, w, h)
+        return
+    cr.new_sub_path()
+    cr.arc(x + w - r, y + r,     r, -math.pi / 2, 0)
+    cr.arc(x + w - r, y + h - r, r,  0,            math.pi / 2)
+    cr.arc(x + r,     y + h - r, r,  math.pi / 2,  math.pi)
+    cr.arc(x + r,     y + r,     r,  math.pi,      1.5 * math.pi)
+    cr.close_path()
+
+
+def _draw_container(cr, x, y, w, h, pct, color, border, radius, bg_op):
+    """
+    Контейнер бара: рамка = максимум шкалы (100%).
+    Внутри — фон трека (прозрачность настраивается) и заливка снизу вверх.
+    """
+    # 1) фон трека — видно, где остаётся место до максимума
+    _rounded_rect(cr, x, y, w, h, radius)
+    cr.set_source_rgba(0.14, 0.14, 0.17, bg_op)
+    cr.fill()
+
+    # 2) заливка — обрезается скруглением контейнера
+    pct = min(100.0, max(0.0, pct))
+    fh  = h * pct / 100.0
+    if fh >= 1:
+        cr.save()
+        _rounded_rect(cr, x, y, w, h, radius)
+        cr.clip()
+        top  = y + h - fh
+        grad = cairo.LinearGradient(x, top, x, y + h)
+        grad.add_color_stop_rgba(0.0, color[0], color[1], color[2], 0.98)
+        grad.add_color_stop_rgba(1.0,
+                                 color[0] * 0.70,
+                                 color[1] * 0.70,
+                                 color[2] * 0.70, 0.98)
+        cr.set_source(grad)
+        cr.rectangle(x, top, w, fh)
+        cr.fill()
+        cr.restore()
+
+    # 3) отметка 50% — помогает считывать значение без тултипа
+    if h >= 16 and w >= 6:
+        cr.set_source_rgba(border[0], border[1], border[2], 0.30)
+        cr.rectangle(x + 1, y + h * 0.5 - 0.5, w - 2, 1)
+        cr.fill()
+
+    # 4) рамка контейнера — её верх и есть отметка 100%
+    _rounded_rect(cr, x + 0.5, y + 0.5, w - 1, h - 1, max(0.0, radius - 0.5))
+    cr.set_line_width(1.0)
+    cr.set_source_rgba(border[0], border[1], border[2], 0.80)
+    cr.stroke()
+
+
 def render_png(disks_data: list, cfg: dict, out_path: Path):
     """
     disks_data : [(name, read_pct, write_pct), ...]
-    Рисует два вертикальных бара на диск, заливка снизу.
-    Формат: имя "sd*" затем прогресс бар (read || write)
+    Рисует два контейнера на диск: рамка = максимум (100%), заливка снизу.
+    Формат: имя диска, затем бары (read || write)
     Пример: sda || sdb || sdc ||
     """
     bar_w   = max(4,  int(cfg.get("bar_width",  10)))
     bar_h   = max(10, int(cfg.get("bar_height", 28)))
     gap     = max(1,  int(cfg.get("bar_gap",    3)))
     label_h = 11
-    pad_v   = 2   # вертикальный отступ сверху и снизу
+    pad_v   = 3   # отступ сверху/снизу (1px уходит на рамку)
     bg_op   = max(0, min(100, int(cfg.get("bg_opacity", 85)))) / 100.0
+    radius  = max(0, min(8,  int(cfg.get("bar_radius",   3))))
     show_read  = cfg.get("show_read_pct", True)
     show_write = cfg.get("show_write_pct", True)
 
     # ширина одного диска: [gap][R-bar][gap][W-bar][gap]
     disk_w  = gap + bar_w + gap + bar_w + gap
 
-    n       = max(1, len(disks_data))
-    img_w   = n * disk_w
+    # ── Ширина под полное имя диска ──────────────────────────────
+    # Подписи замеряем заранее, чтобы «nvme0n1p1» не обрезалось
+    # до «nvme0» и не налезало на соседний диск.
+    probe   = cairo.ImageSurface(cairo.FORMAT_ARGB32, 1, 1)
+    pcr     = cairo.Context(probe)
+    pcr.select_font_face("Monospace", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_NORMAL)
+    pcr.set_font_size(8)
+    label_w = {name: pcr.text_extents(name).width for name, _, _ in disks_data}
+
+    disk_ws = [max(disk_w, label_w[name] + 6) for name, _, _ in disks_data]
+    img_w   = int(sum(disk_ws))
     img_h   = pad_v + bar_h + pad_v + label_h
 
     surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, img_w, img_h)
@@ -214,47 +413,35 @@ def render_png(disks_data: list, cfg: dict, out_path: Path):
 
     rc  = hex_to_rgb(cfg.get("read_color",  "#44ee77"))
     wc  = hex_to_rgb(cfg.get("write_color", "#ee3333"))
-    bg  = (0.25, 0.25, 0.28)   # серый фон пустого бара (более светлый)
-    lc  = (0.70, 0.70, 0.75)   # цвет подписи
+    bc  = hex_to_rgb(cfg.get("border_color", "#9e9ea8"))
+    lc  = (0.78, 0.78, 0.83)   # цвет подписи
 
     for i, (name, read_pct, write_pct) in enumerate(disks_data):
-        ox = i * disk_w   # x-смещение диска
+        ox = sum(disk_ws[:i])   # x-смещение диска (ширина = максимум баров, имя)
 
-        rx = ox + gap               # x левого (read) бара
-        wx = ox + gap + bar_w + gap # x правого (write) бара
+        # пара баров центрируется в своей колонке — подпись и бары
+        # смотрятся симметрично даже у длинных имён (nvme0n1p1)
+        bars_w = gap + bar_w + gap + bar_w + gap
+        bx     = ox + max(0.0, (disk_ws[i] - bars_w) / 2.0)
+        rx = bx + gap               # x левого (read) бара
+        wx = bx + gap + bar_w + gap # x правого (write) бара
         by = pad_v                  # y верха баров
 
-        # ── Фон баров с настраиваемой прозрачностью ──────────────────────────
-        # Рисуем серый фон всегда видимым
-        cr.set_source_rgba(0.25, 0.25, 0.28, bg_op)
-        cr.rectangle(rx, by, bar_w, bar_h)
-        cr.fill()
-        cr.rectangle(wx, by, bar_w, bar_h)
-        cr.fill()
-
-        # ── Read бар (снизу вверх) ──────────────
+        # ── Контейнеры: рамка = максимум (100%) ─────────────────
         if show_read:
-            r_h = bar_h * min(100.0, max(0.0, read_pct)) / 100.0
-            if r_h >= 1:
-                cr.set_source_rgba(*rc, 0.90)
-                cr.rectangle(rx, by + bar_h - r_h, bar_w, r_h)
-                cr.fill()
-
-        # ── Write бар (снизу вверх) ────────────
+            _draw_container(cr, rx, by, bar_w, bar_h,
+                            read_pct, rc, bc, radius, bg_op)
         if show_write:
-            w_h = bar_h * min(100.0, max(0.0, write_pct)) / 100.0
-            if w_h >= 1:
-                cr.set_source_rgba(*wc, 0.90)
-                cr.rectangle(wx, by + bar_h - w_h, bar_w, w_h)
-                cr.fill()
+            _draw_container(cr, wx, by, bar_w, bar_h,
+                            write_pct, wc, bc, radius, bg_op)
 
-        # ── Подпись диска ─────────────────────
+        # ── Подпись диска (полное имя) ─────────
         cr.set_source_rgb(*lc)
         cr.select_font_face("Monospace", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_NORMAL)
         cr.set_font_size(8)
-        label = name[:5]
+        label = name
         te    = cr.text_extents(label)
-        lx    = ox + disk_w / 2 - te.width / 2 - te.x_bearing
+        lx    = ox + disk_ws[i] / 2 - te.width / 2 - te.x_bearing
         ly    = pad_v + bar_h + pad_v + label_h - 2
         cr.move_to(lx, ly)
         cr.show_text(label)
@@ -281,12 +468,321 @@ def fmt_speed(bps: float) -> str:
 
 
 # ──────────────────────────────────────────────────
+#  Tooltip: имя диска + цветные текстовые бары
+# ──────────────────────────────────────────────────
+def _safe_color(value, fallback: str) -> str:
+    """Пропускает только #rrggbb — иначе Pango сломает разметку тултипа."""
+    c = str(value or "").strip()
+    if len(c) == 7 and c[0] == "#":
+        try:
+            int(c[1:], 16)
+            return c
+        except ValueError:
+            pass
+    return fallback
+
+
+def _bar_parts(pct: float, width: int = TOOLTIP_BAR_W):
+    """Делит процент на (заполненную, пустую) часть текстового бара."""
+    pct  = min(100.0, max(0.0, pct))
+    fill = int(round(pct / 100.0 * width))
+    fill = max(0, min(width, fill))
+    return "█" * fill, "░" * (width - fill)
+
+
+def _bar_line(label: str, pct: float, color: str, speed_bps=None) -> str:
+    """
+    Строка тултипа: «Read  ████████░░░░  45.2%   12.5 MB/s».
+    Строка целиком monospace, чтобы █/░ и проценты выравнивались по колонкам.
+    """
+    fill, rest = _bar_parts(pct)
+    speed = f"   {fmt_speed(speed_bps)}" if speed_bps is not None else ""
+    return (
+        '<span font_family="monospace">'
+        f"{label:<7}"
+        f'<span foreground="{color}">{fill}</span>'
+        f'<span foreground="{TOOLTIP_EMPTY_CLR}">{rest}</span>'
+        f"  {pct:5.1f}%{speed}"
+        "</span>"
+    )
+
+
+# ──────────────────────────────────────────────────
+#  Элемент в панели XFCE: disk-io-monitor --setup-panel
+#
+#  Панель хранит конфиг в канале xfconf «xfce4-panel»:
+#    /panels/panel-0/plugin-ids        — массив id элементов (int)
+#    /plugins/plugin-N                 — строка с именем плагина ("genmon")
+#    /plugins/plugin-N/command         — что запускать
+#    /plugins/plugin-N/update-period   — период, мс
+#    /plugins/plugin-N/use-label       — показывать метку
+#
+#  Важная деталь: genmon при выходе панели записывает СВОЮ конфигурацию
+#  обратно в xfconf (сигнал "save"). Поэтому значение, записанное «снаружи»
+#  в уже запущенный элемент, было бы затёрто. Обходим это так: пишем
+#  конфигурацию новому id (его нет в памяти работающей панели) и ставим
+#  его на место старого элемента, а панель перезапускаем.
+# ──────────────────────────────────────────────────
+def _xq(args, timeout=10):
+    """xfconf-query → (rc, stdout). rc = None, если бинарник не запустился."""
+    try:
+        p = subprocess.run(["xfconf-query"] + list(args),
+                           capture_output=True, text=True, timeout=timeout,
+                           encoding="utf-8", errors="replace")
+    except Exception:
+        return None, ""
+    return p.returncode, p.stdout or ""
+
+
+def _xq_list(channel: str, prop: str) -> list:
+    rc, out = _xq(["-c", channel, "-p", prop, "-l"])
+    if rc != 0:
+        return []
+    return [l.strip() for l in out.splitlines() if l.strip()]
+
+
+def _xq_get(channel: str, prop: str):
+    """Скалярное значение или None, если свойства нет."""
+    rc, out = _xq(["-c", channel, "-p", prop])
+    if rc != 0:
+        return None
+    return out.strip()
+
+
+def _xq_get_ints(channel: str, prop: str):
+    """Массив int (например plugin-ids) или None."""
+    rc, out = _xq(["-c", channel, "-p", prop])
+    if rc != 0:
+        return None
+    vals = []
+    for line in out.splitlines():
+        line = line.strip()
+        if not line or line.lower().startswith("value is an array"):
+            continue
+        try:
+            vals.append(int(line))
+        except ValueError:
+            return None
+    return vals
+
+
+def _xq_set(channel: str, prop: str, value, typ: str) -> bool:
+    rc, _ = _xq(["-c", channel, "-p", prop, "-t", typ, "-s", str(value)])
+    return rc == 0
+
+
+def _xq_set_ints(channel: str, prop: str, values: list) -> bool:
+    # -t нужен для каждого значения: иначе xfconf-query не поймёт тип массива
+    args = ["-c", channel, "-p", prop, "-a"]
+    for v in values:
+        args += ["-t", "int", "-s", str(int(v))]
+    rc, _ = _xq(args)
+    return rc == 0
+
+
+def _child_ids(paths: list, prefix: str, kind: str) -> list:
+    """['/plugins/plugin-12', …] → [12, …] для 'plugin' / 'panel'."""
+    out = []
+    head = kind + "-"
+    for p in paths:
+        if not p.startswith(prefix):
+            continue
+        tail = p[len(prefix):]
+        if tail.startswith(head) and tail[len(head):].isdigit():
+            out.append(int(tail[len(head):]))
+    return sorted(set(out))
+
+
+def _panel_ids(channel: str) -> list:
+    """
+    Идентификаторы панелей. /panels бывает двух видов:
+    uint (старый формат, количество панелей) или массив int (id панелей).
+    Запасной путь — поиск '/panels/panel-N' среди свойств канала.
+    """
+    rc, out = _xq(["-c", channel, "-p", "/panels"])
+    if rc == 0:
+        if out.lower().lstrip().startswith("value is an array"):
+            ids = []
+            for line in out.splitlines()[1:]:
+                line = line.strip()
+                if line.isdigit() or (line.startswith("-") and line[1:].isdigit()):
+                    ids.append(int(line))
+            if ids:
+                return sorted(set(ids))
+        else:
+            try:
+                n = int(out.strip())
+            except ValueError:
+                n = -1
+            if n > 0:
+                return list(range(n))
+    return _child_ids(_xq_list(channel, "/panels"), "/panels/", "panel")
+
+
+def _panel_running() -> bool:
+    """Есть ли процесс xfce4-panel (без pgrep — читаем /proc)."""
+    try:
+        for entry in Path("/proc").iterdir():
+            if not entry.name.isdigit():
+                continue
+            try:
+                if (entry / "comm").read_text().strip() == "xfce4-panel":
+                    return True
+            except Exception:
+                continue
+    except Exception:
+        return False
+    return False
+
+
+def _restart_panel() -> bool:
+    try:
+        p = subprocess.run(["xfce4-panel", "-r"], capture_output=True, timeout=15,
+                           encoding="utf-8", errors="replace")
+        return p.returncode == 0
+    except Exception:
+        return False
+
+
+def _is_our_command(value, cmd: str) -> bool:
+    """
+    Занят ли genmon-элемент нашим скриптом.
+    Пустая команда — элемент не настроен, значит свободен.
+    Сравниваем по имени файла, чтобы «/usr/local/bin/disk-io-monitor»
+    и «python3 /home/u/disk-io-monitor» считались нашими.
+    """
+    if value is None or not str(value).strip():
+        return True
+    want = Path(str(cmd).strip().split()[0]).name if str(cmd).strip() else ""
+    if not want:
+        return False
+    return any(Path(tok).name == want for tok in str(value).split())
+
+
+def setup_panel(cmd: str = "disk-io-monitor") -> str:
+    """
+    Добавляет в панель XFCE элемент Generic Monitor с командой `cmd`
+    (или чинит уже существующий). Повторный запуск ничего не ломает:
+    если всё настроено — панель не трогается.
+    """
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        return ("⚠ Запусти без sudo: конфиг панели пишется в твою учётку.\n"
+                "  Выполни:  disk-io-monitor --setup-panel")
+
+    for exe in ("xfconf-query", "xfce4-panel"):
+        if shutil.which(exe) is None:
+            return f"⚠ {exe} не найден — похоже, XFCE не установлен"
+
+    # xfconf отвечает и канал панели существует?
+    rc, out = _xq(["-l"])
+    if rc is None:
+        return "⚠ xfconf-query не запустился — конфигурация XFCE недоступна"
+    if rc != 0:
+        return ("⚠ xfconf-query не смог получить список каналов.\n"
+                "  Похоже, сессия XFCE (xfconf) не запущена — запусти панель "
+                "и повтори установку.")
+    if "xfce4-panel" not in out:
+        return ("⚠ Канал xfce4-panel не найден.\n"
+                "  XFCE в этой сессии ещё не запускался — запусти панель "
+                "и повтори установку.")
+
+    ch = PANEL_CHANNEL
+
+    # Команда, которую будет запускать панель: полный путь надёжнее —
+    # не зависит от PATH графической сессии (вдруг там нет /usr/local/bin).
+    resolved = shutil.which(cmd)
+    if resolved:
+        cmd = resolved
+
+    panel_ids = _panel_ids(ch)
+    if not panel_ids:
+        return "⚠ В конфигурации xfce4-panel нет панелей (/panels)"
+
+    all_plugin_ids = _child_ids(_xq_list(ch, "/plugins"), "/plugins/", "plugin")
+
+    ids_by_panel = {}
+    placed = set()
+    for pid in panel_ids:
+        ids = _xq_get_ints(ch, f"/panels/panel-{pid}/plugin-ids")
+        ids_by_panel[pid] = ids        # None = свойства ещё нет
+        if ids:
+            placed.update(ids)
+
+    # Наши элементы: genmon, уже стоящий на панели, с пустой или нашей командой
+    ours = []
+    for gid in sorted(set(all_plugin_ids) & placed):
+        if _xq_get(ch, f"/plugins/plugin-{gid}") != PANEL_PLUGIN:
+            continue
+        if _is_our_command(_xq_get(ch, f"/plugins/plugin-{gid}/command"), cmd):
+            ours.append(gid)
+
+    # Уже всё настроено — панель не трогаем
+    if len(ours) == 1:
+        gid = ours[0]
+        if (_is_our_command(_xq_get(ch, f"/plugins/plugin-{gid}/command"), cmd)
+                and _xq_get(ch, f"/plugins/plugin-{gid}/update-period") == str(PANEL_PERIOD)
+                and _xq_get(ch, f"/plugins/plugin-{gid}/use-label") == "false"):
+            return "✓ Элемент Generic Monitor уже настроен — панель в порядке"
+
+    # Свежий id: его нет в памяти работающей панели, поэтому её собственный
+    # save при перезапуске не перезапишет наши значения.
+    used = set(placed) | set(all_plugin_ids)
+    new_id = max(used) + 1 if used else 1
+
+    # Куда вставлять: на место первого «нашего» элемента, иначе на первую
+    # панель, где есть список элементов, иначе на первую панель
+    panel_pid = None
+    for pid in panel_ids:
+        if any(g in (ids_by_panel[pid] or []) for g in ours):
+            panel_pid = pid
+            break
+    if panel_pid is None:
+        for pid in panel_ids:
+            if ids_by_panel[pid] is not None:
+                panel_pid = pid
+                break
+    if panel_pid is None:
+        panel_pid = panel_ids[0]
+
+    ids = list(ids_by_panel.get(panel_pid) or [])
+    if ours:
+        pos = ids.index(ours[0])
+        ids = [i for i in ids if i not in ours]
+        ids.insert(min(pos, len(ids)), new_id)
+    else:
+        ids.append(new_id)
+
+    base = f"/plugins/plugin-{new_id}"
+    steps = [
+        _xq_set(ch, base, PANEL_PLUGIN, "string"),
+        _xq_set(ch, f"{base}/command", cmd, "string"),
+        _xq_set(ch, f"{base}/update-period", str(PANEL_PERIOD), "int"),
+        _xq_set(ch, f"{base}/use-label", "false", "bool"),
+        _xq_set(ch, f"{base}/text", PANEL_LABEL, "string"),
+        _xq_set_ints(ch, f"/panels/panel-{panel_pid}/plugin-ids", ids),
+    ]
+    if not all(steps):
+        return "✗ Не удалось записать конфигурацию панели (xfconf-query)"
+
+    if not _panel_running():
+        return (f"✓ Элемент добавлен в конфигурацию (plugin-{new_id}).\n"
+                "  Панель не запущена — он появится при следующем старте XFCE.")
+
+    if not _restart_panel():
+        return (f"⚠ Элемент записан (plugin-{new_id}), но панель не перезапустилась.\n"
+                "  Перезапусти вручную:  xfce4-panel -r")
+
+    return (f"✓ Элемент Generic Monitor добавлен на панель (plugin-{new_id}),\n"
+            f"  команда: {cmd}, период: {PANEL_PERIOD} мс. Панель перезапущена.")
+
+
+# ──────────────────────────────────────────────────
 #  Главная функция
 # ──────────────────────────────────────────────────
 def main():
     cfg         = load_config()
     now         = time.time()
-    disks       = get_physical_disks()
+    disks       = get_targets(cfg.get("disk_mode", "partitions"))
     curr_stats  = read_diskstats()
 
     state       = load_state()
@@ -297,7 +793,16 @@ def main():
     elapsed_sec = max(0.001, now - prev_time)
 
     disks_data  = []
-    tool_lines  = ["💾 Disk I/O Monitor", ""]
+
+    # Цвета баров тултипа (та же палитра, что на панели)
+    rc = _safe_color(cfg.get("read_color"),  "#44ee77")
+    wc = _safe_color(cfg.get("write_color"), "#ee3333")
+    bc = _safe_color(cfg.get("busy_color"),  "#4aa3ff")
+
+    tool_lines  = [
+        '💾 <b>Disk I/O Monitor</b>',
+        '<span foreground="#9a9aa5">────────────────────────────</span>',
+    ]
 
     for name in sorted(disks.keys()):
         curr = curr_stats.get(name, {})
@@ -319,13 +824,20 @@ def main():
 
         disks_data.append((name, read_pct, write_pct))
 
-        tool_lines.append(f"  📀  {name}   ({disks[name]})")
-        tool_lines.append(f"       ▲ Read:   {read_pct:.1f}%   │   {fmt_speed(read_speed_bps)}")
-        tool_lines.append(f"       ▼ Write:  {write_pct:.1f}%   │   {fmt_speed(write_speed_bps)}")
-        tool_lines.append(f"       ⏱ Total:  {busy_pct:.1f}%")
+        # Имя диска + его устройство
+        tool_lines.append(
+            f'📀 <b>{name}</b>  <span foreground="#9a9aa5">{disks[name]}</span>'
+        )
+        # Цветные текстовые прогресс-бары
+        tool_lines.append(_bar_line("Read",  read_pct,  rc, read_speed_bps))
+        tool_lines.append(_bar_line("Write", write_pct, wc, write_speed_bps))
+        tool_lines.append(_bar_line("Total", busy_pct,  bc))
         tool_lines.append("")
 
-    tool_lines.append("⚙  Нажми для настроек")
+    if len(disks_data) == 0:
+        tool_lines.append('<span foreground="#9a9aa5">Диски не найдены</span>')
+
+    tool_lines.append('⚙ <span foreground="#9a9aa5">Нажми для настроек</span>')
 
     # Сохраняем состояние
     save_state({
@@ -355,4 +867,8 @@ def main():
 
 
 if __name__ == "__main__":
+    # --setup-panel: добавить/починить элемент в панели XFCE и выйти
+    if len(sys.argv) > 1 and sys.argv[1] in ("--setup-panel", "--add-to-panel"):
+        print(setup_panel())
+        sys.exit(0)
     main()
